@@ -1,0 +1,11 @@
+{
+    "name": "ZSkyBlockPV",
+    "description": "Hypixel API proxy using SBPV.",
+    "author": "Zephy (Nvidia2080Ti)",
+    "requires": [
+        "ZCore",
+        "ZRequest"
+    ],
+    "version": "1.0.0",
+    "entry": "index.js"
+}
