@@ -180,13 +180,8 @@ class SkyBlockPVClient {
     joinServer() {
         const serverId = `${UUID.randomUUID().toString()}`
         // I don't save this, read top of file
-        const session = Client.getMinecraft().user
-        Client.getMinecraft().services().sessionService().joinServer(
-            session.getProfileId(),
-            session.getAccessToken(),
-            serverId,
-        )
-        return { username: `${session.getName()}`, serverId }
+        Client.joinServerSession(serverId)
+        return { username: `${ZPlayer.getName()}`, serverId }
     }
 
     classifyAuthError(e) {
