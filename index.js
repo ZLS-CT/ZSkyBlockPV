@@ -67,7 +67,9 @@ const safeCall = (callback, ...args) => {
         callback(...args)
     } catch (e) {
         print(`[ZSkyBlockPV] Callback failed: ${e}\n${e?.stack ?? ""}`)
-        if (debug) ChatDebug("Callback failed", e, e?.stack)
+        if (debug) {
+            ChatDebug("Callback failed", e, e?.stack)
+        }
     }
 }
 
@@ -76,7 +78,7 @@ const sbpvLoaded = () => {
         return !!isModLoaded(sbpvModId)
     } catch (e) { }
     try {
-        return !!Java.type("net.fabricmc.loader.api.FabricLoader").getInstance().isModLoaded(sbpvModId)
+        return FabricLoader.getInstance().isModLoaded(sbpvModId)
     } catch (e) { }
     return false
 }
@@ -106,7 +108,9 @@ class SkyBlockPVBridge {
         } catch (e) {
             this.error = e
             this.available = false
-            if (debug) ChatDebug("SkyBlockPV is loaded but its PvAPI could not be reached, using the built-in client", e)
+            if (debug) {
+                ChatDebug("SkyBlockPV is loaded but its PvAPI could not be reached, using the built-in client", e)
+            }
         }
     }
 
@@ -126,7 +130,7 @@ class SkyBlockPVBridge {
             done(success, value)
         }
         const resume = (result) => {
-            if (result != null && typeof result === "object" && typeof result.getClass === "function" && `${result.getClass().getName()}` === "kotlin.Result$Failure") {
+            if (result?.getClass && `${result.getClass().getName()}` == "kotlin.Result$Failure") {
                 finish(false, result.exception)
                 return
             }
@@ -144,7 +148,9 @@ class SkyBlockPVBridge {
             finish(false, e)
             return
         }
-        if (returned == null || !this.suspended.equals(returned)) resume(returned)
+        if (returned == null || !this.suspended.equals(returned)) {
+            resume(returned)
+        }
     }
 
     authenticate(bypassCache, done) {
@@ -201,8 +207,12 @@ class SkyBlockPVClient {
             if (!waiters) return
             this.authWaiters = null
             this.authenticationState = state
-            if (!this.bridge.available) this.key = ok ? key : null
-            if (debug) ChatDebug(`SkyBlockPV authentication ${ok ? "succeeded" : "failed"} (${state})`, error ?? "")
+            if (!this.bridge.available) {
+                this.key = ok ? key : null
+            }
+            if (debug) {
+                ChatDebug(`SkyBlockPV authentication ${ok ? "succeeded" : "failed"} (${state})`, error ?? "")
+            }
 
             const result = ok ? { state } : this.failure(error)
             waiters.forEach((callback) => safeCall(callback, ok, result))
@@ -222,8 +232,11 @@ class SkyBlockPVClient {
             new Thread(() => {
                 this.bridge.authenticate(bypassCache, (success, value) => {
                     const ok = success && this.bridge.isAuthenticated()
-                    if (ok) this.finishAuth(true, null, AuthenticationState.SUCCEEDED)
-                    else this.finishAuth(false, success ? new Error("SkyBlockPV failed to authenticate") : value, AuthenticationState.REJECTED)
+                    if (ok) {
+                        this.finishAuth(true, null, AuthenticationState.SUCCEEDED)
+                    } else {
+                        this.finishAuth(false, success ? new Error("SkyBlockPV failed to authenticate") : value, AuthenticationState.REJECTED)
+                    }
                 })
             }).start()
             return
@@ -250,8 +263,8 @@ class SkyBlockPVClient {
                 .then((response) => {
                     const status = Number(response.status)
                     const key = isOk(status) ? `${response.body ?? ""}`.trim() : ""
-                    if (key.length === 0) {
-                        const state = status === 429 ? AuthenticationState.PV_RATE_LIMIT : AuthenticationState.REJECTED
+                    if (key.length == 0) {
+                        const state = status == 429 ? AuthenticationState.PV_RATE_LIMIT : AuthenticationState.REJECTED
                         this.finishAuth(false, new Error(`SkyBlockPV authentication failed (${status})`), state)
                         return
                     }
@@ -296,18 +309,23 @@ class SkyBlockPVClient {
                     done(true, data, Date.now() + (Number.isFinite(expireIn) ? expireIn : cacheTime))
                     return
                 }
-                if (status === 401 && !retried) {
-                    if (debug) ChatDebug(`Got 401 for ${path}, re-authenticating`)
+                if (status == 401 && !retried) {
+                    if (debug) {
+                        ChatDebug(`Got 401 for ${path}, re-authenticating`)
+                    }
                     runOnMain(() => {
                         this.key = null
                         this.ensureAuth((ok, result) => {
-                            if (ok) this.directGet(path, intent, done, true)
-                            else done(false, result)
+                            if (ok) {
+                                this.directGet(path, intent, done, true)
+                            } else {
+                                done(false, result)
+                            }
                         }, true)
                     })
                     return
                 }
-                if (status === 401) {
+                if (status == 401) {
                     runOnMain(() => {
                         this.key = null
                         this.authenticationState = AuthenticationState.REJECTED
@@ -354,7 +372,9 @@ class SkyBlockPVClient {
             safeCall(callback, true, cached.data)
             return
         }
-        if (cached) delete this.cache[path]
+        if (cached) {
+            delete this.cache[path]
+        }
 
         const pending = this.requests[path]
         if (pending && !pending.completed && now - pending.timestamp < timeoutTime) {
@@ -368,7 +388,9 @@ class SkyBlockPVClient {
         const done = (success, data, expiresAt) => runOnMain(() => {
             if (outgoing.completed) return
             outgoing.completed = true
-            if (this.requests[path] === outgoing) delete this.requests[path]
+            if (this.requests[path] == outgoing) {
+                delete this.requests[path]
+            }
             if (success) {
                 this.cache[path] = {
                     data,
@@ -385,8 +407,11 @@ class SkyBlockPVClient {
                     done(false, result)
                     return
                 }
-                if (this.bridge.available) this.bridgeGet(path, intent, done)
-                else this.directGet(path, intent, done, false)
+                if (this.bridge.available) {
+                    this.bridgeGet(path, intent, done)
+                } else {
+                    this.directGet(path, intent, done, false)
+                }
             })
         } catch (e) {
             done(false, this.failure(e))
@@ -407,7 +432,9 @@ class SkyBlockPVClient {
                     return
                 }
 
-                if (debug) ChatDebug(`Request failed, retrying ${currentRetryCount + 1}/${_maxRetryCount}`)
+                if (debug) {
+                    ChatDebug(`Request failed, retrying ${currentRetryCount + 1}/${_maxRetryCount}`)
+                }
                 StartDelayedCallback(`sbpvRetry${path}#${++retryId}`, retryDelayMs, () => {
                     this.getWithRetries(path, intent, callback, neverExpire, _maxRetryCount, currentRetryCount + 1)
                 })
