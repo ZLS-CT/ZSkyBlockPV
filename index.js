@@ -261,7 +261,7 @@ class SkyBlockPVClient {
                 timeout: timeoutTime,
             })
                 .then((response) => {
-                    const status = Number(response.status)
+                    const status = response.status
                     const key = isOk(status) ? `${response.body ?? ""}`.trim() : ""
                     if (key.length == 0) {
                         const state = status == 429 ? AuthenticationState.PV_RATE_LIMIT : AuthenticationState.REJECTED
@@ -302,11 +302,11 @@ class SkyBlockPVClient {
             timeout: timeoutTime,
         })
             .then((response) => {
-                const status = Number(response.status)
+                const status = response.status
                 if (isOk(status)) {
                     const data = JSON.parse(response.body)
-                    const expireIn = parseInt((response.headers || {})["x-backend-expire-in"])
-                    done(true, data, Date.now() + (Number.isFinite(expireIn) ? expireIn : cacheTime))
+                    const expireIn = parseInt((response.headers || {})["x-backend-expire-in"] ?? cacheTime)
+                    done(true, data, Date.now() + expireIn)
                     return
                 }
                 if (status == 401 && !retried) {
@@ -358,7 +358,7 @@ class SkyBlockPVClient {
 
                 let expiresAt = Date.now() + cacheTime
                 try {
-                    expiresAt = Number(value.getSecond().toEpochMilliseconds())
+                    expiresAt = parseInt(value.getSecond().toEpochMilliseconds())
                 } catch (e) { }
                 done(true, data, expiresAt)
             })
