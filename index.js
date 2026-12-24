@@ -67,9 +67,7 @@ const safeCall = (callback, ...args) => {
         callback(...args)
     } catch (e) {
         print(`[ZSkyBlockPV] Callback failed: ${e}\n${e?.stack ?? ""}`)
-        if (debug) {
-            ChatDebug("Callback failed", e, e?.stack)
-        }
+        if (debug) ChatDebug("Callback failed", e, e?.stack)
     }
 }
 
@@ -108,9 +106,7 @@ class SkyBlockPVBridge {
         } catch (e) {
             this.error = e
             this.available = false
-            if (debug) {
-                ChatDebug("SkyBlockPV is loaded but its PvAPI could not be reached, using the built-in client", e)
-            }
+            if (debug) ChatDebug("SkyBlockPV is loaded but its PvAPI could not be reached, using the built-in client", e)
         }
     }
 
@@ -210,9 +206,7 @@ class SkyBlockPVClient {
             if (!this.bridge.available) {
                 this.key = ok ? key : null
             }
-            if (debug) {
-                ChatDebug(`SkyBlockPV authentication ${ok ? "succeeded" : "failed"} (${state})`, error ?? "")
-            }
+            if (debug) ChatDebug(`SkyBlockPV authentication ${ok ? "succeeded" : "failed"} (${state})`, error ?? "")
 
             const result = ok ? { state } : this.failure(error)
             waiters.forEach((callback) => safeCall(callback, ok, result))
@@ -310,9 +304,7 @@ class SkyBlockPVClient {
                     return
                 }
                 if (status == 401 && !retried) {
-                    if (debug) {
-                        ChatDebug(`Got 401 for ${path}, re-authenticating`)
-                    }
+                    if (debug) ChatDebug(`Got 401 for ${path}, re-authenticating`)
                     runOnMain(() => {
                         this.key = null
                         this.ensureAuth((ok, result) => {
@@ -432,9 +424,7 @@ class SkyBlockPVClient {
                     return
                 }
 
-                if (debug) {
-                    ChatDebug(`Request failed, retrying ${currentRetryCount + 1}/${_maxRetryCount}`)
-                }
+                if (debug) ChatDebug(`Request failed, retrying ${currentRetryCount + 1}/${_maxRetryCount}`)
                 StartDelayedCallback(`sbpvRetry${path}#${++retryId}`, retryDelayMs, () => {
                     this.getWithRetries(path, intent, callback, neverExpire, _maxRetryCount, currentRetryCount + 1)
                 })
