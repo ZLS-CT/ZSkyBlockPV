@@ -1,30 +1,49 @@
 /*
-    * All of this is a 1:1 copy of SBPV's client, session handling included.
-    * 0 data is stored, sent, or accessed outside of what is sent to the SBPV API, of which I have no control over.
-    * Data sent to the SBPV API includes the username and a randomized serverID used to verify that the account used is real.
+    * Portions of this code are from the SkyBlockPv mod.
+    * The SBPV half is a port of SBPV's client, session handling included. The Aaron's Mod half is only a fallback.
     *
-    * If you use SBPV, you have already used this code.
+    * What gets sent, and where (I have no control over either API):
+    * - SBPV API (skyblock-pv.thatgravyboat.tech): your username, a randomized serverID used to verify that the account
+    *   is real, and the UUIDs being looked up.
+    * - Aaron's Mod API (api.azureaaron.net), only when SBPV fails or is rate limited: the UUIDs being looked up, and,
+    *   unless Aaron's Mod already supplied a token, your UUID, your Minecraft profile PUBLIC key with Mojang's signature,
+    *   and random data signed by your private key. The private key itself is never sent.
+    * Your access token is only used by Minecraft's own joinServer call. Nothing is written to disk.
     *
     * Credit to Meowdding for the original implementation
     * Proofs:
     * https://github.com/meowdding/skyblock-pv/blob/master/src/main/kotlin/me/owdding/skyblockpv/api/PvAPI.kt
     * https://github.com/meowdding/skyblock-pv/blob/master/src/main/kotlin/me/owdding/skyblockpv/api/CachedApi.kt
     * https://github.com/meowdding/skyblock-pv/blob/master/src/main/kotlin/me/owdding/skyblockpv/api/CachedApis.kt
+    * https://github.com/AzureAaron/aaron-mod/blob/HEAD/src/main/java/net/azureaaron/mod/utils/ApiAuthentication.java
 */
 
 import { fetch } from "../ZRequest/fetch"
 import { gameVersionString, isModLoaded, getInstalledModVersion, StartDelayedCallback, _ChatDebug, ChatDebug } from "../ZCore"
 
 const apiRoot = "https://skyblock-pv.thatgravyboat.tech"
+const aaronAuthUrl = "https://api.azureaaron.net/authenticate"
+const aaronHypixelRoot = "https://api.azureaaron.net/hypixel/v2/"
 const sbpvModId = "skyblockpv"
+const aaronModId = "aaron-mod"
 const fallbackPvVersion = "1.10.0"
+const fallbackAaronVersion = `3.2.0+${gameVersionString}`
+const aaronSignAlgorithm = "SHA256withRSA"
 const cacheTime = 5 * 60 * 1000
+const maxCachedPaths = 200
 const timeoutTime = 30 * 1000
 const authCooldownMs = 60 * 1000
+const aaronAuthCooldownMs = 60 * 1000
+const aaronTokenRefreshBufferMs = 5 * 60 * 1000
+const sbpvRateLimitCooldownMs = 30 * 1000
+const aaronRateLimitCooldownMs = 15 * 1000
+const maxRetryAfterMs = 5 * 60 * 1000
 const maxRetryCount = 3
 const retryDelayMs = 1000
 const chatPrefix = "§6[§bSkyBlockPV§6] §r"
 const debug = false
+const ByteBuffer = Java.class("java.nio.ByteBuffer")
+const Signature = Java.class("java.security.Signature")
 let retryId = 0
 
 export const AuthenticationState = {
@@ -39,6 +58,8 @@ export const AuthenticationState = {
 }
 const ChatLog = (...strings) => _ChatDebug(chatPrefix, ...strings)
 
+const compactUuid = (uuid) => `${uuid}`.trim().toLowerCase().replace(/-/g, "")
+
 const formatUuid = (uuid) => {
     const raw = `${uuid}`.trim().toLowerCase()
     const compact = raw.replace(/-/g, "")
@@ -51,6 +72,33 @@ export const museumPath = (profileUuid) => `/museum/${formatUuid(profileUuid)}`
 export const statusPath = (uuid) => `/status/${formatUuid(uuid)}`
 export const profilesPath = (uuid) => `/profiles/${formatUuid(uuid)}`
 export const playerPath = (uuid) => `/player/${formatUuid(uuid)}`
+
+const aaronEndpoints = {
+    profiles: (id) => `skyblock/profiles?uuid=${compactUuid(id)}`,
+    player: (id) => `player?uuid=${compactUuid(id)}`,
+    status: (id) => `status?uuid=${compactUuid(id)}`,
+    garden: (id) => `skyblock/garden?profile=${formatUuid(id)}`,
+    museum: (id) => `skyblock/museum?profile=${formatUuid(id)}`,
+}
+
+// null when Aaron's API has no equivalent for the path
+const toAaronHypixelUrl = (path) => {
+    const match = /^\/(profiles|player|status|garden|museum)\/([^/?#]+)$/.exec(`${path}`)
+    return match ? `${aaronHypixelRoot}${aaronEndpoints[match[1]](match[2])}` : null
+}
+
+// Goes through a string because values may be Java numbers
+const toInt = (value, fallback = 0) => {
+    const parsed = parseInt(`${value}`, 10)
+    return isNaN(parsed) ? fallback : parsed
+}
+
+const secondsUntil = (time) => Math.ceil((time - Date.now()) / 1000)
+
+const parseRetryAfterMs = (headers, defaultMs) => {
+    const seconds = toInt((headers || {})["retry-after"])
+    return seconds > 0 ? Math.min(seconds * 1000, maxRetryAfterMs) : defaultMs
+}
 
 const isOk = (status) => status >= 200 && status < 300
 
@@ -71,31 +119,333 @@ const safeCall = (callback, ...args) => {
     }
 }
 
-const sbpvLoaded = () => {
+// Everything that goes wrong, including fetch itself throwing, reaches onError. Otherwise callers would wait forever.
+const sendRequest = (url, options, onResponse, onError) => {
     try {
-        return !!isModLoaded(sbpvModId)
+        fetch(url, { ...options, fullResponse: true, timeout: timeoutTime })
+            .then(onResponse)
+            .catch(onError)
+    } catch (e) {
+        onError(e)
+    }
+}
+
+const runInThread = (fn, onError) => {
+    new Thread(() => {
+        try {
+            fn()
+        } catch (e) {
+            onError(e)
+        }
+    }).start()
+}
+
+const modLoaded = (modId) => {
+    try {
+        return !!isModLoaded(modId)
     } catch (e) { }
     try {
-        return FabricLoader.getInstance().isModLoaded(sbpvModId)
+        return FabricLoader.getInstance().isModLoaded(modId)
     } catch (e) { }
     return false
 }
 
-const pvVersion = () => {
+const installedVersion = (modId, fallback) => {
     try {
-        const version = getInstalledModVersion(sbpvModId)
-        if (version) return version
-    } catch (e) { }
-    return fallbackPvVersion
+        return `${getInstalledModVersion(modId) || fallback}`
+    } catch (e) {
+        return fallback
+    }
 }
 
-const userAgent = () => `SkyBlockPV/${pvVersion()}/${gameVersionString}`
+const aaronVersion = () => installedVersion(aaronModId, fallbackAaronVersion)
+
+const userAgent = () => `SkyBlockPV/${installedVersion(sbpvModId, fallbackPvVersion)}/${gameVersionString}`
+
+const aaronUserAgent = () => `Aaron's Mod/${aaronVersion()} (${gameVersionString})`
+
+class AaronModBridge {
+    constructor() {
+        this.available = false
+        this.apiAuth = null
+        if (!modLoaded(aaronModId)) return
+
+        try {
+            this.apiAuth = Java.class("net.azureaaron.mod.utils.ApiAuthentication")
+            this.available = this.apiAuth != null
+        } catch (e) {
+            this.available = false
+            if (debug) ChatDebug("Aaron's Mod is loaded but its ApiAuthentication could not be reached, using the built-in client", e)
+        }
+    }
+
+    getToken() {
+        if (!this.available) return null
+        try {
+            const token = this.apiAuth.getToken()
+            if (token == null) return null
+            const tokenText = `${token}`.trim()
+            return tokenText.length > 0 ? tokenText : null
+        } catch (e) {
+            return null
+        }
+    }
+}
+
+class AaronModClient {
+    constructor() {
+        this.tokenInfo = null
+        this.lastAuthTry = 0
+        this.authWaiters = null
+        this.keyPairExpired = false
+        this.rateLimitUntil = 0
+        this.bridge = new AaronModBridge()
+    }
+
+    startRateLimit(headers) {
+        const until = Date.now() + parseRetryAfterMs(headers, aaronRateLimitCooldownMs)
+        runOnMain(() => {
+            this.rateLimitUntil = until
+        })
+    }
+
+    isTokenValid() {
+        if (!this.tokenInfo) return false
+        const { issuedAt, expiresAt } = this.tokenInfo
+        if (expiresAt <= 0) return true
+        const buffer = expiresAt - issuedAt > aaronTokenRefreshBufferMs ? aaronTokenRefreshBufferMs : 0
+        return Date.now() < expiresAt - buffer
+    }
+
+    getValidToken(allowBridge = true) {
+        if (allowBridge) {
+            const bridgeToken = this.bridge.getToken()
+            if (bridgeToken) return { token: bridgeToken, fromBridge: true }
+        }
+        if (this.isTokenValid()) return { token: this.tokenInfo.token, fromBridge: false }
+        return null
+    }
+
+    buildTokenRequest() {
+        if (!Client.getProfileKeyPair) {
+            return { error: new Error("ZJS does not expose Client.getProfileKeyPair"), expired: false }
+        }
+        const keyPair = Client.getProfileKeyPair()
+        if (!keyPair) {
+            return { error: new Error("Failed to fetch Minecraft profile key pair"), expired: false }
+        }
+        if (keyPair.expired) {
+            return { error: new Error("Minecraft profile key pair has expired"), expired: true }
+        }
+
+        const publicKey = `${Base64.getMimeEncoder().encodeToString(keyPair.publicKey.getEncoded())}`
+        const publicKeySignature = `${Base64.getEncoder().encodeToString(keyPair.publicKeySignature)}`
+
+        const signature = Signature.getInstance(aaronSignAlgorithm)
+        const randomUuid = UUID.randomUUID()
+        const buffer = ByteBuffer.allocate(16)
+        buffer.putLong(randomUuid.getMostSignificantBits())
+        buffer.putLong(randomUuid.getLeastSignificantBits())
+        const originalBytes = buffer.array()
+
+        signature.initSign(keyPair.privateKey)
+        signature.update(originalBytes)
+        const signedBytes = signature.sign()
+
+        return {
+            request: {
+                keyPair: {
+                    uuid: `${keyPair.uuid}`,
+                    publicKey: publicKey,
+                    publicKeySignature: publicKeySignature,
+                    expiresAt: toInt(keyPair.expiresAt),
+                },
+                signedData: {
+                    original: `${Base64.getEncoder().encodeToString(originalBytes)}`,
+                    signed: `${Base64.getEncoder().encodeToString(signedBytes)}`,
+                },
+                mod: aaronModId,
+                minecraftVersion: `${gameVersionString}`,
+                modVersion: aaronVersion(),
+            },
+        }
+    }
+
+    finishAuth(ok, error, tokenInfo = null, expired = false) {
+        runOnMain(() => {
+            const waiters = this.authWaiters
+            if (!waiters) return
+            this.authWaiters = null
+            // Minecraft can't renew an expired key pair without a restart, so there is no point in trying again
+            if (expired) this.keyPairExpired = true
+            this.tokenInfo = ok ? tokenInfo : null
+            if (debug) ChatDebug(`Aaron API authentication ${ok ? "succeeded" : "failed"}`, error ?? "")
+
+            const result = ok ? { token: tokenInfo.token, fromBridge: false } : { error: error }
+            waiters.forEach((callback) => safeCall(callback, ok, result))
+        })
+    }
+
+    authenticate(callback) {
+        if (this.authWaiters) {
+            this.authWaiters.push(callback)
+            return
+        }
+        this.authWaiters = [callback]
+        this.lastAuthTry = Date.now()
+
+        const fail = (error, expired = false) => this.finishAuth(false, error, null, expired)
+
+        runInThread(() => {
+            const built = this.buildTokenRequest()
+            if (built.error) {
+                fail(built.error, built.expired)
+                return
+            }
+
+            sendRequest(aaronAuthUrl, {
+                method: "POST",
+                headers: {
+                    "User-Agent": aaronUserAgent(),
+                    "Accept": "application/json",
+                },
+                body: built.request,
+            }, (response) => {
+                const status = response.status
+                if (!isOk(status)) {
+                    if (status == 429) this.startRateLimit(response.headers)
+                    fail(new Error(`Aaron API authentication failed (${status})`))
+                    return
+                }
+
+                const parsed = JSON.parse(response.body)
+                const token = `${parsed?.token ?? ""}`.trim()
+                if (token.length == 0) {
+                    fail(new Error("Aaron API authentication returned an empty token"))
+                    return
+                }
+
+                this.finishAuth(true, null, {
+                    token,
+                    issuedAt: toInt(parsed.issuedAt, Date.now()),
+                    expiresAt: toInt(parsed.expiresAt),
+                })
+            }, (e) => fail(e))
+        }, (e) => fail(e))
+    }
+
+    ensureAuth(callback, force = false) {
+        const existing = this.getValidToken(!force)
+        if (existing) {
+            callback(true, existing)
+            return
+        }
+        if (this.authWaiters) {
+            this.authWaiters.push(callback)
+            return
+        }
+        if (this.keyPairExpired) {
+            callback(false, { error: new Error("Minecraft profile key pair has expired") })
+            return
+        }
+        if (!force && this.lastAuthTry > 0 && Date.now() - this.lastAuthTry < aaronAuthCooldownMs) {
+            const seconds = secondsUntil(this.lastAuthTry + aaronAuthCooldownMs)
+            callback(false, { error: new Error(`Aaron API authentication failed, retrying in ${seconds}s`) })
+            return
+        }
+        this.authenticate(callback)
+    }
+
+    // Returns false if the token was already replaced, so a late 401 can't throw away a newer one
+    invalidateToken(token) {
+        if (this.tokenInfo?.token !== token) return false
+        this.tokenInfo = null
+        return true
+    }
+
+    fetchUrl(url, path, token, fromBridge, done, retried) {
+        sendRequest(url, {
+            headers: {
+                "User-Agent": aaronUserAgent(),
+                "Accept": "application/json",
+                "Authorization": `Bearer ${token}`,
+            },
+        }, (response) => {
+            const status = response.status
+            if (isOk(status)) {
+                let data
+                try {
+                    data = JSON.parse(response.body)
+                } catch (e) {
+                    done(false, { error: e, status })
+                    return
+                }
+                done(true, data, Date.now() + cacheTime)
+                return
+            }
+
+            if (status == 401 && !retried) {
+                if (debug) ChatDebug(`Got 401 from Aaron API for ${path}, re-authenticating`)
+                runOnMain(() => {
+                    const invalidated = this.invalidateToken(token)
+                    this.ensureAuth((ok, result) => {
+                        if (ok) {
+                            this.fetchUrl(url, path, result.token, result.fromBridge, done, true)
+                        } else {
+                            done(false, result)
+                        }
+                    }, fromBridge || invalidated)
+                })
+                return
+            }
+
+            if (status == 401) runOnMain(() => this.invalidateToken(token))
+            if (status == 429) this.startRateLimit(response.headers)
+
+            done(false, {
+                error: new Error(`Aaron API request failed for ${path} (${status})`),
+                status,
+                body: response.body,
+            })
+        }, (e) => done(false, { error: e }))
+    }
+
+    get(path, done) {
+        const url = toAaronHypixelUrl(path)
+        if (!url) {
+            done(false, { error: new Error(`Aaron API does not support path ${path}`) })
+            return
+        }
+        if (Date.now() < this.rateLimitUntil) {
+            const seconds = secondsUntil(this.rateLimitUntil)
+            done(false, {
+                error: new Error(`Aaron API rate limited, retrying in ${seconds}s`),
+                status: 429,
+            })
+            return
+        }
+        this.ensureAuth((ok, result) => {
+            if (!ok) {
+                done(false, result)
+                return
+            }
+            this.fetchUrl(url, path, result.token, result.fromBridge, done, false)
+        })
+    }
+
+    clearToken() {
+        this.tokenInfo = null
+        this.lastAuthTry = 0
+        this.keyPairExpired = false
+        this.rateLimitUntil = 0
+    }
+}
 
 class SkyBlockPVBridge {
     constructor() {
         this.available = false
         this.error = null
-        if (!sbpvLoaded()) return
+        if (!modLoaded(sbpvModId)) return
 
         try {
             this.pvApi = Java.class("me.owdding.skyblockpv.api.PvAPI").INSTANCE
@@ -132,14 +482,13 @@ class SkyBlockPVBridge {
             }
             finish(true, result)
         }
-        const continuation = new this.Continuation({
-            getContext: () => this.emptyContext,
-            resumeWith: (result) => resume(result),
-        })
 
         let returned
         try {
-            returned = invoke(continuation)
+            returned = invoke(new this.Continuation({
+                getContext: () => this.emptyContext,
+                resumeWith: (result) => resume(result),
+            }))
         } catch (e) {
             finish(false, e)
             return
@@ -163,10 +512,12 @@ class SkyBlockPVClient {
         this.key = null
         this.authenticationState = AuthenticationState.NOT_ATTEMPTED
         this.lastAuthTry = 0
+        this.sbpvRateLimitUntil = 0
         this.authWaiters = null
         this.cache = {}
         this.requests = {}
         this.bridge = new SkyBlockPVBridge()
+        this.aaronClient = new AaronModClient()
     }
 
     failure(error, extra = {}) {
@@ -175,6 +526,13 @@ class SkyBlockPVClient {
             state: this.getAuthenticationState(),
             ...extra,
         }
+    }
+
+    startRateLimit(headers, defaultMs) {
+        const until = Date.now() + parseRetryAfterMs(headers, defaultMs)
+        runOnMain(() => {
+            this.sbpvRateLimitUntil = until
+        })
     }
 
     joinServer() {
@@ -218,49 +576,41 @@ class SkyBlockPVClient {
         this.authenticationState = AuthenticationState.AUTHENTICATING
 
         if (this.bridge.available) {
-            new Thread(() => {
+            runInThread(() => {
                 this.bridge.authenticate(bypassCache, (success, value) => {
-                    const ok = success && this.bridge.isAuthenticated()
-                    if (ok) {
+                    if (success && this.bridge.isAuthenticated()) {
                         this.finishAuth(true, null, AuthenticationState.SUCCEEDED)
                     } else {
                         this.finishAuth(false, success ? new Error("SkyBlockPV failed to authenticate") : value, AuthenticationState.REJECTED)
                     }
                 })
-            }).start()
+            }, (e) => this.finishAuth(false, e, AuthenticationState.REJECTED))
             return
         }
 
-        new Thread(() => {
-            let session
-            try {
-                session = this.joinServer()
-            } catch (e) {
-                this.finishAuth(false, e, this.classifyAuthError(e))
-                return
-            }
+        const fail = (e) => this.finishAuth(false, e, this.classifyAuthError(e))
 
-            fetch(`${apiRoot}/authenticate${bypassCache ? "?bypassCache=true" : ""}`, {
+        runInThread(() => {
+            const session = this.joinServer()
+
+            sendRequest(`${apiRoot}/authenticate${bypassCache ? "?bypassCache=true" : ""}`, {
                 headers: {
                     "User-Agent": userAgent(),
                     "x-minecraft-username": session.username,
                     "x-minecraft-server": session.serverId,
                 },
-                fullResponse: true,
-                timeout: timeoutTime,
-            })
-                .then((response) => {
-                    const status = response.status
-                    const key = isOk(status) ? `${response.body ?? ""}`.trim() : ""
-                    if (key.length == 0) {
-                        const state = status == 429 ? AuthenticationState.PV_RATE_LIMIT : AuthenticationState.REJECTED
-                        this.finishAuth(false, new Error(`SkyBlockPV authentication failed (${status})`), state)
-                        return
-                    }
+            }, (response) => {
+                const status = response.status
+                const key = isOk(status) ? `${response.body ?? ""}`.trim() : ""
+                if (key.length > 0) {
                     this.finishAuth(true, null, AuthenticationState.SUCCEEDED, key)
-                })
-                .catch((e) => this.finishAuth(false, e, this.classifyAuthError(e)))
-        }).start()
+                    return
+                }
+                if (status == 429) this.startRateLimit(response.headers, authCooldownMs)
+                const state = status == 429 ? AuthenticationState.PV_RATE_LIMIT : AuthenticationState.REJECTED
+                this.finishAuth(false, new Error(`SkyBlockPV authentication failed (${status})`), state)
+            }, fail)
+        }, fail)
     }
 
     ensureAuth(callback, force = false) {
@@ -273,58 +623,69 @@ class SkyBlockPVClient {
             return
         }
         if (!force && this.lastAuthTry > 0 && Date.now() - this.lastAuthTry < authCooldownMs) {
-            const seconds = Math.ceil((authCooldownMs - (Date.now() - this.lastAuthTry)) / 1000)
+            const seconds = secondsUntil(this.lastAuthTry + authCooldownMs)
             callback(false, this.failure(new Error(`SkyBlockPV authentication failed, retrying in ${seconds}s`)))
             return
         }
         this.authenticate(callback)
     }
 
+    // Returns false if the key was already replaced, so a late 401 can't throw away a newer one
+    invalidateKey(key) {
+        if (this.key !== key) return false
+        this.key = null
+        return true
+    }
+
     directGet(path, intent, done, retried) {
-        fetch(`${apiRoot}${path}`, {
+        const key = this.key
+        sendRequest(`${apiRoot}${path}`, {
             headers: {
                 "User-Agent": userAgent(),
-                "Authorization": this.key,
+                "Authorization": key,
                 "X-Intent": intent ?? "unknown",
             },
-            fullResponse: true,
-            timeout: timeoutTime,
-        })
-            .then((response) => {
-                const status = response.status
-                if (isOk(status)) {
-                    const data = JSON.parse(response.body)
-                    const expireIn = parseInt((response.headers || {})["x-backend-expire-in"] ?? cacheTime)
-                    done(true, data, Date.now() + expireIn)
-                    return
-                }
-                if (status == 401 && !retried) {
-                    if (debug) ChatDebug(`Got 401 for ${path}, re-authenticating`)
-                    runOnMain(() => {
-                        this.key = null
-                        this.ensureAuth((ok, result) => {
-                            if (ok) {
-                                this.directGet(path, intent, done, true)
-                            } else {
-                                done(false, result)
-                            }
-                        }, true)
-                    })
-                    return
-                }
-                if (status == 401) {
-                    runOnMain(() => {
-                        this.key = null
-                        this.authenticationState = AuthenticationState.REJECTED
-                    })
-                }
-                done(false, this.failure(new Error(`SkyBlockPV request failed for ${path} (${status})`), { status, body: response.body }))
-            })
-            .catch((e) => done(false, this.failure(e)))
+        }, (response) => {
+            const status = response.status
+            if (isOk(status)) {
+                const data = JSON.parse(response.body)
+                const expireIn = toInt((response.headers || {})["x-backend-expire-in"], cacheTime)
+                done(true, data, Date.now() + expireIn)
+                return
+            }
+
+            if (status == 401 && !retried) {
+                if (debug) ChatDebug(`Got 401 for ${path}, re-authenticating`)
+                runOnMain(() => {
+                    const invalidated = this.invalidateKey(key)
+                    this.ensureAuth((ok, result) => {
+                        if (ok) {
+                            this.directGet(path, intent, done, true)
+                        } else {
+                            done(false, result)
+                        }
+                    }, invalidated)
+                })
+                return
+            }
+
+            if (status == 401) {
+                runOnMain(() => {
+                    if (this.invalidateKey(key)) this.authenticationState = AuthenticationState.REJECTED
+                })
+            }
+
+            const extra = { status, body: response.body }
+            if (status == 429) {
+                this.startRateLimit(response.headers, sbpvRateLimitCooldownMs)
+                extra.state = AuthenticationState.PV_RATE_LIMIT
+            }
+            done(false, this.failure(new Error(`SkyBlockPV request failed for ${path} (${status})`), extra))
+        }, (e) => done(false, this.failure(e)))
     }
 
     bridgeGet(path, intent, done) {
-        new Thread(() => {
+        runInThread(() => {
             this.bridge.fetchPath(path, intent ?? "unknown", (success, value) => {
                 if (!success) {
                     done(false, this.failure(value))
@@ -345,11 +706,38 @@ class SkyBlockPVClient {
 
                 let expiresAt = Date.now() + cacheTime
                 try {
-                    expiresAt = parseInt(value.getSecond().toEpochMilliseconds())
+                    expiresAt = toInt(value.getSecond().toEpochMilliseconds(), expiresAt)
                 } catch (e) { }
                 done(true, data, expiresAt)
             })
-        }).start()
+        }, (e) => done(false, this.failure(e)))
+    }
+
+    // Leaves room for one new entry. Only evicts live entries (oldest first) if dropping the expired ones wasn't enough.
+    removeOldCache() {
+        const now = Date.now()
+        Object.keys(this.cache).forEach((path) => {
+            if (this.cache[path].expiresAt <= now) delete this.cache[path]
+        })
+        const paths = Object.keys(this.cache)
+        const excessCount = Math.max(0, paths.length - maxCachedPaths + 1)
+        paths.slice(0, excessCount).forEach((path) => delete this.cache[path])
+    }
+
+    shouldFallbackToAaron(path, result) {
+        if (!toAaronHypixelUrl(path)) return false
+        if (result?.state == AuthenticationState.PV_RATE_LIMIT) return true
+        // No status means it never got a response (auth failure, timeout, unreadable data)
+        const status = result?.status
+        if (status == null) return true
+        return status == 401 || status == 429 || status >= 500
+    }
+
+    // Asking again won't change the answer to a bad request or a missing profile
+    isRetryable(result) {
+        const status = result?.status
+        if (status == null || status == 401 || status == 408 || status == 429) return true
+        return status < 400 || status >= 500
     }
 
     request(path, intent, callback, neverExpire = false) {
@@ -379,6 +767,7 @@ class SkyBlockPVClient {
                 delete this.requests[path]
             }
             if (success) {
+                this.removeOldCache()
                 this.cache[path] = {
                     data,
                     fetchedAt: Date.now(),
@@ -388,32 +777,83 @@ class SkyBlockPVClient {
             outgoing.handlers.forEach((handler) => safeCall(handler, success, data))
         })
 
+        const tryFallback = (primaryResult) => runOnMain(() => {
+            if (outgoing.completed) return
+            if (debug) ChatDebug(`Falling back to Aaron API for ${path}`)
+            this.aaronClient.get(path, (fallbackOk, fallbackData, fallbackExpiresAt) => {
+                if (fallbackOk) {
+                    done(true, fallbackData, fallbackExpiresAt)
+                    return
+                }
+                if (primaryResult) {
+                    done(false, {
+                        ...primaryResult,
+                        fallbackError: fallbackData,
+                    })
+                    return
+                }
+                done(false, this.failure(
+                    fallbackData?.error || new Error(`Fallback request failed for ${path}`),
+                    {
+                        state: AuthenticationState.PV_RATE_LIMIT,
+                        status: fallbackData?.status ?? 429,
+                        fallbackError: fallbackData,
+                    },
+                ))
+            })
+        })
+
+        const onPrimaryDone = (success, data, expiresAt) => {
+            if (success) {
+                done(true, data, expiresAt)
+                return
+            }
+            if (this.shouldFallbackToAaron(path, data)) {
+                tryFallback(data)
+                return
+            }
+            done(false, data)
+        }
+
+        if (now < this.sbpvRateLimitUntil) {
+            if (toAaronHypixelUrl(path)) {
+                tryFallback(null)
+                return
+            }
+            done(false, this.failure(
+                new Error(`SkyBlockPV rate limited, retrying in ${secondsUntil(this.sbpvRateLimitUntil)}s`),
+                { status: 429, state: AuthenticationState.PV_RATE_LIMIT },
+            ))
+            return
+        }
+
         try {
             this.ensureAuth((ok, result) => {
                 if (!ok) {
-                    done(false, result)
+                    onPrimaryDone(false, result)
                     return
                 }
                 if (this.bridge.available) {
-                    this.bridgeGet(path, intent, done)
+                    this.bridgeGet(path, intent, onPrimaryDone)
                 } else {
-                    this.directGet(path, intent, done, false)
+                    this.directGet(path, intent, onPrimaryDone, false)
                 }
             })
         } catch (e) {
-            done(false, this.failure(e))
+            onPrimaryDone(false, this.failure(e))
         }
     }
 
     getWithRetries(path, intent, callback, neverExpire = false, _maxRetryCount = maxRetryCount, currentRetryCount = 0) {
         this.request(path, intent, (success, data) => {
-            if (!success && currentRetryCount < _maxRetryCount) {
+            if (!success && currentRetryCount < _maxRetryCount && this.isRetryable(data)) {
                 const state = this.getAuthenticationState()
                 if (state == AuthenticationState.REJECTED) {
                     ChatLog("§cSkyBlockPV request rejected. Not retrying.")
                     callback(false, data)
                     return
-                } else if (state == AuthenticationState.INVALID_SESSION_TOKEN) {
+                }
+                if (state == AuthenticationState.INVALID_SESSION_TOKEN) {
                     ChatLog("§cSkyBlockPV request failed due to invalid session token. Not retrying.")
                     callback(false, data)
                     return
@@ -459,7 +899,9 @@ class SkyBlockPVClient {
     clearKey = () => {
         this.key = null
         this.lastAuthTry = 0
+        this.sbpvRateLimitUntil = 0
         this.authenticationState = AuthenticationState.NOT_ATTEMPTED
+        this.aaronClient.clearToken()
     }
 
     getPath = (path, callback, intent = "unknown", _maxRetryCount = 0) => {
