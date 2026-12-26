@@ -56,6 +56,20 @@ export const AuthenticationState = {
     REJECTED: "REJECTED",
     SUCCEEDED: "SUCCEEDED",
 }
+
+export const ApiEndpoint = {
+    AUTO: "AUTO",
+    SBPV: "SBPV",
+    AARON: "AARON",
+    AARON_FIRST: "AARON_FIRST",
+}
+
+const normalizeEndpoint = (endpoint, fallback = ApiEndpoint.AUTO) => {
+    if (endpoint == null) return fallback
+    const key = `${endpoint}`.trim().toUpperCase()
+    if (ApiEndpoint[key]) return ApiEndpoint[key]
+    return fallback
+}
 const ChatLog = (...strings) => _ChatDebug(chatPrefix, ...strings)
 
 const compactUuid = (uuid) => `${uuid}`.trim().toLowerCase().replace(/-/g, "")
@@ -516,6 +530,7 @@ class SkyBlockPVClient {
         this.authWaiters = null
         this.cache = {}
         this.requests = {}
+        this.defaultEndpoint = ApiEndpoint.AUTO
         this.bridge = new SkyBlockPVBridge()
         this.aaronClient = new AaronModClient()
     }
@@ -724,13 +739,17 @@ class SkyBlockPVClient {
         paths.slice(0, excessCount).forEach((path) => delete this.cache[path])
     }
 
-    shouldFallbackToAaron(path, result) {
-        if (!toAaronHypixelUrl(path)) return false
+    isFallbackStatus(result) {
         if (result?.state == AuthenticationState.PV_RATE_LIMIT) return true
         // No status means it never got a response (auth failure, timeout, unreadable data)
         const status = result?.status
         if (status == null) return true
         return status == 401 || status == 429 || status >= 500
+    }
+
+    shouldFallbackToAaron(path, result) {
+        if (!toAaronHypixelUrl(path)) return false
+        return this.isFallbackStatus(result)
     }
 
     // Asking again won't change the answer to a bad request or a missing profile
@@ -740,7 +759,33 @@ class SkyBlockPVClient {
         return status < 400 || status >= 500
     }
 
-    request(path, intent, callback, neverExpire = false) {
+    runSbpv(path, intent, onDone) {
+        if (Date.now() < this.sbpvRateLimitUntil) {
+            onDone(false, this.failure(
+                new Error(`SkyBlockPV rate limited, retrying in ${secondsUntil(this.sbpvRateLimitUntil)}s`),
+                { status: 429, state: AuthenticationState.PV_RATE_LIMIT },
+            ))
+            return
+        }
+        try {
+            this.ensureAuth((ok, result) => {
+                if (!ok) {
+                    onDone(false, result)
+                    return
+                }
+                if (this.bridge.available) {
+                    this.bridgeGet(path, intent, onDone)
+                } else {
+                    this.directGet(path, intent, onDone, false)
+                }
+            })
+        } catch (e) {
+            onDone(false, this.failure(e))
+        }
+    }
+
+    request(path, intent, callback, neverExpire = false, endpoint = this.defaultEndpoint) {
+        const resolvedEndpoint = normalizeEndpoint(endpoint, this.defaultEndpoint)
         const now = Date.now()
         const cached = this.cache[path]
         if (cached && cached.expiresAt > now) {
@@ -751,20 +796,21 @@ class SkyBlockPVClient {
             delete this.cache[path]
         }
 
-        const pending = this.requests[path]
+        const requestKey = `${resolvedEndpoint}:${path}`
+        const pending = this.requests[requestKey]
         if (pending && !pending.completed && now - pending.timestamp < timeoutTime) {
             pending.handlers.push(callback)
             return
         }
 
         const outgoing = { handlers: [callback], completed: false, timestamp: now }
-        this.requests[path] = outgoing
+        this.requests[requestKey] = outgoing
 
         const done = (success, data, expiresAt) => runOnMain(() => {
             if (outgoing.completed) return
             outgoing.completed = true
-            if (this.requests[path] == outgoing) {
-                delete this.requests[path]
+            if (this.requests[requestKey] == outgoing) {
+                delete this.requests[requestKey]
             }
             if (success) {
                 this.removeOldCache()
@@ -776,6 +822,48 @@ class SkyBlockPVClient {
             }
             outgoing.handlers.forEach((handler) => safeCall(handler, success, data))
         })
+
+        if (resolvedEndpoint == ApiEndpoint.SBPV) {
+            this.runSbpv(path, intent, done)
+            return
+        }
+
+        if (resolvedEndpoint == ApiEndpoint.AARON) {
+            this.aaronClient.get(path, done)
+            return
+        }
+
+        if (resolvedEndpoint == ApiEndpoint.AARON_FIRST) {
+            if (!toAaronHypixelUrl(path) || this.aaronClient.keyPairExpired || now < this.aaronClient.rateLimitUntil) {
+                this.runSbpv(path, intent, done)
+                return
+            }
+            this.aaronClient.get(path, (ok, data, expiresAt) => {
+                if (ok) {
+                    done(true, data, expiresAt)
+                    return
+                }
+                if (!this.isFallbackStatus(data)) {
+                    done(false, data)
+                    return
+                }
+                runOnMain(() => {
+                    if (outgoing.completed) return
+                    if (debug) ChatDebug(`Falling back to SkyBlockPV for ${path}`)
+                    this.runSbpv(path, intent, (sbpvOk, sbpvData, sbpvExpiresAt) => {
+                        if (sbpvOk) {
+                            done(true, sbpvData, sbpvExpiresAt)
+                            return
+                        }
+                        done(false, {
+                            ...sbpvData,
+                            primaryError: data,
+                        })
+                    })
+                })
+            })
+            return
+        }
 
         const tryFallback = (primaryResult) => runOnMain(() => {
             if (outgoing.completed) return
@@ -803,18 +891,6 @@ class SkyBlockPVClient {
             })
         })
 
-        const onPrimaryDone = (success, data, expiresAt) => {
-            if (success) {
-                done(true, data, expiresAt)
-                return
-            }
-            if (this.shouldFallbackToAaron(path, data)) {
-                tryFallback(data)
-                return
-            }
-            done(false, data)
-        }
-
         if (now < this.sbpvRateLimitUntil) {
             if (toAaronHypixelUrl(path)) {
                 tryFallback(null)
@@ -827,46 +903,50 @@ class SkyBlockPVClient {
             return
         }
 
-        try {
-            this.ensureAuth((ok, result) => {
-                if (!ok) {
-                    onPrimaryDone(false, result)
-                    return
-                }
-                if (this.bridge.available) {
-                    this.bridgeGet(path, intent, onPrimaryDone)
-                } else {
-                    this.directGet(path, intent, onPrimaryDone, false)
-                }
-            })
-        } catch (e) {
-            onPrimaryDone(false, this.failure(e))
-        }
+        this.runSbpv(path, intent, (ok, data, expiresAt) => {
+            if (ok) {
+                done(true, data, expiresAt)
+                return
+            }
+            if (this.shouldFallbackToAaron(path, data)) {
+                tryFallback(data)
+                return
+            }
+            done(false, data)
+        })
     }
 
-    getWithRetries(path, intent, callback, neverExpire = false, _maxRetryCount = maxRetryCount, currentRetryCount = 0) {
+    getWithRetries(path, intent, callback, neverExpire = false, _maxRetryCount = maxRetryCount, currentRetryCount = 0, endpoint = this.defaultEndpoint) {
+        const resolvedEndpoint = normalizeEndpoint(endpoint, this.defaultEndpoint)
         this.request(path, intent, (success, data) => {
             if (!success && currentRetryCount < _maxRetryCount && this.isRetryable(data)) {
-                const state = this.getAuthenticationState()
-                if (state == AuthenticationState.REJECTED) {
-                    ChatLog("§cSkyBlockPV request rejected. Not retrying.")
+                const aaronUnavailable = !toAaronHypixelUrl(path) || this.aaronClient.keyPairExpired
+                if (resolvedEndpoint == ApiEndpoint.AARON && aaronUnavailable) {
                     callback(false, data)
                     return
                 }
-                if (state == AuthenticationState.INVALID_SESSION_TOKEN) {
-                    ChatLog("§cSkyBlockPV request failed due to invalid session token. Not retrying.")
-                    callback(false, data)
-                    return
+                if (resolvedEndpoint == ApiEndpoint.SBPV || aaronUnavailable) {
+                    const state = this.getAuthenticationState()
+                    if (state == AuthenticationState.REJECTED) {
+                        ChatLog("§cSkyBlockPV request rejected. Not retrying.")
+                        callback(false, data)
+                        return
+                    }
+                    if (state == AuthenticationState.INVALID_SESSION_TOKEN) {
+                        ChatLog("§cSkyBlockPV request failed due to invalid session token. Not retrying.")
+                        callback(false, data)
+                        return
+                    }
                 }
 
                 if (debug) ChatDebug(`Request failed, retrying ${currentRetryCount + 1}/${_maxRetryCount}`)
                 StartDelayedCallback(`sbpvRetry${path}#${++retryId}`, retryDelayMs, () => {
-                    this.getWithRetries(path, intent, callback, neverExpire, _maxRetryCount, currentRetryCount + 1)
+                    this.getWithRetries(path, intent, callback, neverExpire, _maxRetryCount, currentRetryCount + 1, resolvedEndpoint)
                 })
                 return
             }
             callback(success, data)
-        }, neverExpire)
+        }, neverExpire, resolvedEndpoint)
     }
 
     isUsingSkyBlockPV() {
@@ -904,23 +984,32 @@ class SkyBlockPVClient {
         this.aaronClient.clearToken()
     }
 
-    getPath = (path, callback, intent = "unknown", _maxRetryCount = 0) => {
-        this.getWithRetries(path, intent, callback, false, _maxRetryCount)
+    setEndpoint = (endpoint) => {
+        this.defaultEndpoint = normalizeEndpoint(endpoint, ApiEndpoint.AUTO)
+        return this.defaultEndpoint
     }
-    getProfiles = (uuid, callback, intent = "unknown", _maxRetryCount = 0) => {
-        this.getWithRetries(profilesPath(uuid), intent, callback, false, _maxRetryCount)
+
+    getEndpoint = () => {
+        return this.defaultEndpoint
     }
-    getPlayer = (uuid, callback, intent = "cache", _maxRetryCount = 0) => {
-        this.getWithRetries(playerPath(uuid), intent, callback, true, _maxRetryCount)
+
+    getPath = (path, callback, intent = "unknown", _maxRetryCount = 0, endpoint = this.defaultEndpoint) => {
+        this.getWithRetries(path, intent, callback, false, _maxRetryCount, 0, endpoint)
     }
-    getStatus = (uuid, callback, intent = "unknown", _maxRetryCount = 0) => {
-        this.getWithRetries(statusPath(uuid), intent, callback, false, _maxRetryCount)
+    getProfiles = (uuid, callback, intent = "unknown", _maxRetryCount = 0, endpoint = this.defaultEndpoint) => {
+        this.getWithRetries(profilesPath(uuid), intent, callback, false, _maxRetryCount, 0, endpoint)
     }
-    getGardenForProfile = (profileUuid, callback, intent = "unknown", _maxRetryCount = 0) => {
-        this.getWithRetries(gardenPath(profileUuid), intent, callback, false, _maxRetryCount)
+    getPlayer = (uuid, callback, intent = "cache", _maxRetryCount = 0, endpoint = this.defaultEndpoint) => {
+        this.getWithRetries(playerPath(uuid), intent, callback, true, _maxRetryCount, 0, endpoint)
     }
-    getMuseumForProfile = (profileUuid, callback, intent = "unknown", _maxRetryCount = 0) => {
-        this.getWithRetries(museumPath(profileUuid), intent, callback, false, _maxRetryCount)
+    getStatus = (uuid, callback, intent = "unknown", _maxRetryCount = 0, endpoint = this.defaultEndpoint) => {
+        this.getWithRetries(statusPath(uuid), intent, callback, false, _maxRetryCount, 0, endpoint)
+    }
+    getGardenForProfile = (profileUuid, callback, intent = "unknown", _maxRetryCount = 0, endpoint = this.defaultEndpoint) => {
+        this.getWithRetries(gardenPath(profileUuid), intent, callback, false, _maxRetryCount, 0, endpoint)
+    }
+    getMuseumForProfile = (profileUuid, callback, intent = "unknown", _maxRetryCount = 0, endpoint = this.defaultEndpoint) => {
+        this.getWithRetries(museumPath(profileUuid), intent, callback, false, _maxRetryCount, 0, endpoint)
     }
 }
 export const pvClient = new SkyBlockPVClient()
