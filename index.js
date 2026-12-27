@@ -241,9 +241,6 @@ class AaronModClient {
     }
 
     buildTokenRequest() {
-        if (!Client.getProfileKeyPair) {
-            return { error: new Error("ZJS does not expose Client.getProfileKeyPair"), expired: false }
-        }
         const keyPair = Client.getProfileKeyPair()
         if (!keyPair) {
             return { error: new Error("Failed to fetch Minecraft profile key pair"), expired: false }
